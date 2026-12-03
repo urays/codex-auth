@@ -917,11 +917,41 @@ PYEOF
 }
 
 # ------------- usage query -------------
+request_usage() {
+  local access_token="$1" account_id="$2"
+  # Scope the quota to this pool entry when the token can access multiple workspaces.
+  curl -sS \
+    --connect-timeout 8 \
+    --max-time 15 \
+    -w $'\n%{http_code}' \
+    "$USAGE_URL" \
+    -H 'accept: */*' \
+    -H 'accept-language: en-GB,en;q=0.9,zh-CN;q=0.8,zh;q=0.7,en-US;q=0.6,ja;q=0.5' \
+    -H "authorization: Bearer $access_token" \
+    -H "ChatGPT-Account-Id: $account_id" \
+    -H 'priority: u=1, i' \
+    -H 'referer: https://chatgpt.com/codex/settings/usage' \
+    -H 'sec-ch-ua: "Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"' \
+    -H 'sec-ch-ua-arch: "arm"' \
+    -H 'sec-ch-ua-bitness: "64"' \
+    -H 'sec-ch-ua-full-version: "146.0.7680.80"' \
+    -H 'sec-ch-ua-full-version-list: "Chromium";v="146.0.7680.80", "Not-A.Brand";v="24.0.0.0", "Google Chrome";v="146.0.7680.80"' \
+    -H 'sec-ch-ua-mobile: ?0' \
+    -H 'sec-ch-ua-model: ""' \
+    -H 'sec-ch-ua-platform: "macOS"' \
+    -H 'sec-ch-ua-platform-version: "26.3.1"' \
+    -H 'sec-fetch-dest: empty' \
+    -H 'sec-fetch-mode: cors' \
+    -H 'sec-fetch-site: same-origin' \
+    -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36' \
+    -H 'x-openai-target-path: /backend-api/wham/usage'
+}
+
 fetch_usage_for_account() {
   local raw_account="$1" token_email="$2"
   local auth_mode identity display_name is_current
   local access_token account_id email plan_type limit_reached
-  local response_body http_code tmp_body curl_status=0 query_error
+  local response response_body http_code tmp_error curl_error curl_status attempt query_error
   local reset_count reset_details reset_response reset_response_body reset_http_code
 
   auth_mode="$(get_auth_mode "$raw_account")"
@@ -984,48 +1014,28 @@ fetch_usage_for_account() {
     return
   fi
 
-  # Match Codex's account-scoped backend requests. A user token can access
-  # multiple workspaces; without this header /wham/usage may return the
-  # default workspace's quota instead of this pool entry's quota.
-  tmp_body="$(mktemp)"
-  http_code="$(
-    curl -sS \
-      --connect-timeout 3 \
-      --max-time 10 \
-      -o "$tmp_body" \
-      -w '%{http_code}' \
-      "$USAGE_URL" \
-      -H 'accept: */*' \
-      -H 'accept-language: en-GB,en;q=0.9,zh-CN;q=0.8,zh;q=0.7,en-US;q=0.6,ja;q=0.5' \
-      -H "authorization: Bearer $access_token" \
-      -H "ChatGPT-Account-Id: $account_id" \
-      -H 'priority: u=1, i' \
-      -H 'referer: https://chatgpt.com/codex/settings/usage' \
-      -H 'sec-ch-ua: "Chromium";v="146", "Not-A.Brand";v="24", "Google Chrome";v="146"' \
-      -H 'sec-ch-ua-arch: "arm"' \
-      -H 'sec-ch-ua-bitness: "64"' \
-      -H 'sec-ch-ua-full-version: "146.0.7680.80"' \
-      -H 'sec-ch-ua-full-version-list: "Chromium";v="146.0.7680.80", "Not-A.Brand";v="24.0.0.0", "Google Chrome";v="146.0.7680.80"' \
-      -H 'sec-ch-ua-mobile: ?0' \
-      -H 'sec-ch-ua-model: ""' \
-      -H 'sec-ch-ua-platform: "macOS"' \
-      -H 'sec-ch-ua-platform-version: "26.3.1"' \
-      -H 'sec-fetch-dest: empty' \
-      -H 'sec-fetch-mode: cors' \
-      -H 'sec-fetch-site: same-origin' \
-      -H 'user-agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36' \
-      -H 'x-openai-target-path: /backend-api/wham/usage'
-  )" || curl_status=$?
-  response_body="$(cat "$tmp_body" 2>/dev/null || true)"
-  rm -f "$tmp_body"
+  tmp_error="$(mktemp)"
+  for attempt in 1 2; do
+    curl_status=0
+    response="$(request_usage "$access_token" "$account_id" 2>"$tmp_error")" || curl_status=$?
+    [[ "$curl_status" -eq 28 ]] || break
+  done
+  curl_error="$(<"$tmp_error")"
+  rm -f "$tmp_error"
+  http_code="${response##*$'\n'}"
+  response_body="${response%$'\n'*}"
 
   if [[ "$curl_status" -ne 0 || "$http_code" != "200" ]]; then
     if [[ "$curl_status" -eq 28 ]]; then
-      query_error="usage request timed out"
+      query_error="usage request timed out after $attempt attempts"
     elif [[ "$curl_status" -ne 0 ]]; then
       query_error="usage request failed (curl exit $curl_status)"
     else
       query_error="$(http_error_text "$http_code")"
+    fi
+    if [[ "$curl_status" -ne 0 && -n "$curl_error" ]]; then
+      curl_error="${curl_error##*$'\n'}"
+      query_error+=": ${curl_error#"curl: ($curl_status) "}"
     fi
     local fallback_email
     fallback_email="${token_email:-$account_id}"
