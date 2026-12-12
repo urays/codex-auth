@@ -139,7 +139,7 @@ while True:
         break
     except BlockingIOError:
         if time.monotonic() >= deadline:
-            print(f"Error: another codex-auth operation is using {sys.argv[2]}; retry after it finishes.", file=sys.stderr)
+            print(f"Error: timed out waiting for {sys.argv[2]}. Finish other Codex activity and retry.", file=sys.stderr)
             sys.exit(1)
         time.sleep(0.05)
 PY
@@ -163,6 +163,20 @@ with_state_locks() (
   fi
   "$@"
 )
+
+# Codex 0.177.3 takes auth.lock before the auth.json commit lock. Keep our
+# own locks for the full operation, but hold these only for local file work.
+# On error the with_state_locks subshell closes the descriptors automatically.
+lock_codex_auth() {
+  exec 6<>"$CODEX_AUTH_HOME/auth.lock" || return 1
+  lock_descriptor 6 "$CODEX_AUTH_HOME/auth.lock" || return 1
+  exec 7<>"${CURRENT_AUTH_FILE}.lock" || return 1
+  lock_descriptor 7 "${CURRENT_AUTH_FILE}.lock"
+}
+
+unlock_codex_auth() {
+  exec 7>&- 6>&-
+}
 
 # ------------- auth pool helpers -------------
 # Match AuthDotJson::resolved_mode in the current Codex CLI. auth_mode is optional.
@@ -309,6 +323,14 @@ try:
         for key in ("id_token", "access_token", "refresh_token"):
             require(isinstance(tokens[key], str))
         require(tokens.get("account_id") is None or isinstance(tokens["account_id"], str))
+        # Both fields are optional on older logins. Preserve them verbatim.
+        owner = tokens.get("login_owner_id")
+        require(owner is None or isinstance(owner, str))
+        provenance = tokens.get("oauth_provenance")
+        if provenance is not None:
+            require(isinstance(provenance, dict))
+            for key in ("issuer", "client_id"):
+                require(isinstance(provenance[key], str))
         claims = jwt_claims(tokens["id_token"])
         for section in (claims, claims.get("https://api.openai.com/profile")):
             require(section is None or isinstance(section, dict))
@@ -338,6 +360,8 @@ try:
         else:
             previous = expected["tokens"]
             require(tokens["account_id"] == previous["account_id"])
+            if previous.get("login_owner_id") is not None:
+                require(tokens.get("login_owner_id") == previous["login_owner_id"])
             for key in ("id_token", "access_token"):
                 if tokens[key] != previous[key]:
                     before, after = principal(jwt_claims(previous[key])), principal(jwt_claims(tokens[key]))
@@ -376,6 +400,7 @@ check_pool_refresh_order() {
   # Compare actual instants, including offsets and fractional seconds. Reading
   # auth.json later does not imply that its credential is newer.
   decision="$(python3 - "$TMP_SNAPSHOT_FILE" 3<<<"$matching" <<'PY'
+import base64
 from datetime import datetime
 import json
 import os
@@ -397,6 +422,47 @@ def timestamp(value):
     except ValueError:
         return None
 
+def claims(token):
+    try:
+        header, payload, signature = token.split(".")
+        if header and payload and signature:
+            payload += "=" * (-len(payload) % 4)
+            decoded = json.loads(base64.b64decode(payload, altchars=b"-_", validate=True))
+            if isinstance(decoded, dict):
+                return decoded
+    except (AttributeError, TypeError, ValueError):
+        pass
+    return {}
+
+def login_fields(tokens):
+    # Codex omits these two optional fields when reserializing nulls.
+    fields = {"login_owner_id": None, "oauth_provenance": None, **tokens}
+    fields.pop("access_token", None)
+    return fields
+
+def workspace_exchange(previous, live):
+    # accountSession/switch can return to a saved workspace without a refresh.
+    # Only the access token may differ. This also compares the refresh token,
+    # ID token, login_owner_id and OAuth provenance, including on legacy logins.
+    if not isinstance(previous, dict) or login_fields(previous) != login_fields(live):
+        return None
+    auth = "https://api.openai.com/auth"
+    identity = claims(live["id_token"]).get(auth)
+    access = claims(live["access_token"])
+    selected = access.get(auth)
+    if not isinstance(identity, dict) or not isinstance(selected, dict):
+        return None
+    user = identity.get("chatgpt_user_id") or identity.get("user_id")
+    if (not user or user != (selected.get("chatgpt_user_id") or selected.get("user_id"))
+            or selected.get("chatgpt_account_id") != live["account_id"]):
+        return None
+    # A shared pool may already have a later exchange for this same login.
+    before = claims(previous.get("access_token")).get("iat")
+    after = access.get("iat")
+    if type(before) is int and type(after) is int and before > after:
+        return "keep"
+    return "replace"
+
 with open(sys.argv[1]) as stream:
     current = json.load(stream)
 with os.fdopen(3) as stream:
@@ -410,8 +476,12 @@ for entry in saved:
     if saved_time > current_time:
         newer = True
     elif saved_time == current_time and entry.get("tokens") != current["tokens"]:
-        print("Error: current and saved credentials conflict at the same refresh timestamp; refusing to overwrite the pool.", file=sys.stderr)
-        sys.exit(1)
+        exchange = workspace_exchange(entry.get("tokens"), current["tokens"])
+        if exchange is None:
+            print("Error: current and saved credentials conflict at the same refresh timestamp; refusing to overwrite the pool.", file=sys.stderr)
+            sys.exit(1)
+        if exchange == "keep":
+            newer = True
 print("keep" if newer else "replace")
 PY
   )" || return 1
@@ -527,7 +597,7 @@ remove_saved_auth_locked() {
 codex_cli() (
   # Close locks permanently in this subshell. Bash 3.2 can otherwise pass
   # saved copies of temporarily redirected descriptors to a new daemon.
-  exec 8>&- 9>&-
+  exec 6>&- 7>&- 8>&- 9>&-
   CODEX_HOME="$CODEX_AUTH_HOME" exec codex "$@"
 )
 
@@ -699,13 +769,21 @@ activate_auth() {
 current_auth_matches_snapshot() {
   if [[ "$CURRENT_AUTH_SNAPSHOT" == "null" ]]; then
     [[ ! -e "$CURRENT_AUTH_FILE" && ! -L "$CURRENT_AUTH_FILE" ]] && return 0
-  elif [[ -f "$CURRENT_AUTH_FILE" ]] &&
-    jq -se --argjson expected "$CURRENT_AUTH_SNAPSHOT" \
-      'length == 1 and .[0] == $expected' "$CURRENT_AUTH_FILE" >/dev/null; then
+  elif [[ -f "$CURRENT_AUTH_FILE" && ! -L "$CURRENT_AUTH_FILE" ]] &&
+    jq -se --slurpfile expected "$TMP_SNAPSHOT_FILE" \
+      'length == 1 and . == $expected' "$CURRENT_AUTH_FILE" >/dev/null; then
     return 0
   fi
   echo "Error: auth.json changed during account selection; finish other Codex activity and retry." >&2
   return 1
+}
+
+prepare_auth_write() {
+  lock_codex_auth || return 1
+  # A CLI writer may have committed while we were waiting for either lock.
+  current_auth_matches_snapshot || return 1
+  ensure_file_store_config || return 1
+  current_auth_matches_snapshot
 }
 
 activate_auth_locked() {
@@ -732,23 +810,18 @@ activate_auth_locked() {
      ! chmod 600 "$TMP_AUTH_FILE"; then
     return 1
   fi
-  current_auth_matches_snapshot || return 1
-  ensure_file_store_config || return 1
-  # Other Codex clients do not take our lock. Detect their refreshes before
-  # replacing auth.json; callers still need to finish active Codex work first.
-  current_auth_matches_snapshot || return 1
-  if jq -e --argjson current "$CURRENT_AUTH_SNAPSHOT" '. == $current' \
-    >/dev/null <<<"$selected"; then
-    if [[ "$FILE_STORE_CONFIG_CHANGED" -eq 1 ]]; then
-      finish_account_change "$selected" || return 1
+  prepare_auth_write || return 1
+  if [[ "$CURRENT_AUTH_SNAPSHOT" != "null" ]] &&
+    jq -e --slurpfile current "$TMP_SNAPSHOT_FILE" '. == $current[0]' "$TMP_AUTH_FILE" >/dev/null; then
+    [[ "$FILE_STORE_CONFIG_CHANGED" -eq 1 ]] || return 0
+  else
+    if ! mv -f -- "$TMP_AUTH_FILE" "$CURRENT_AUTH_FILE"; then
+      echo "Error: could not replace auth.json; daemon was not restarted." >&2
+      return 1
     fi
-    return 0
+    unset TMP_AUTH_FILE
   fi
-  if ! mv -f -- "$TMP_AUTH_FILE" "$CURRENT_AUTH_FILE"; then
-    echo "Error: could not replace auth.json; daemon was not restarted." >&2
-    return 1
-  fi
-  unset TMP_AUTH_FILE
+  unlock_codex_auth
   finish_account_change "$selected"
 }
 
@@ -887,18 +960,17 @@ http_error_text() {
 }
 
 decode_id_token() {
-  # Decode display metadata once per account. Subscription claims are present
-  # in stored tokens but are not modeled by Codex v0.153.4; they are cached
-  # observations, not a live billing query. JWT exp is not a subscription date.
+  # Subscription claims are cached observations. JWT exp is not a subscription date.
   local raw="$1" jwt
   jwt="$(jq -r '.tokens.id_token // empty' <<<"$raw")"
   [[ -z "$jwt" || "$jwt" == "null" ]] && return 1
-  python3 - "$jwt" <<'PYEOF'
+  python3 - 3<<<"$jwt" <<'PYEOF'
 import base64
 import json
-import sys
+import os
 
-jwt = sys.argv[1]
+with os.fdopen(3) as stream:
+    jwt = stream.read().strip()
 try:
     payload = jwt.split(".")[1]
     payload += "=" * (-len(payload) % 4)
@@ -906,8 +978,12 @@ try:
     auth = claims.get("https://api.openai.com/auth")
     if not isinstance(auth, dict):
         auth = {}
+    email = claims.get("email")
+    profile = claims.get("https://api.openai.com/profile")
+    if (not isinstance(email, str) or not email.strip()) and isinstance(profile, dict):
+        email = profile.get("email")
     metadata = {
-        "email": claims.get("email"),
+        "email": email,
         "subscription_active_until": auth.get("chatgpt_subscription_active_until"),
     }
     print(json.dumps({k: v if isinstance(v, str) else None for k, v in metadata.items()}))
@@ -1192,26 +1268,34 @@ fetch_usage_for_account() {
         elif $is_secondary then "secondary usage"
         else "usage" end;
 
-    # Display names mirror KnownPlan::display_name
-    # (codex-rs/protocol/src/auth.rs).
+    # Match the CLI /status labels (codex-rs/tui/src/subscription.rs).
     def plan_display($p):
       { "guest": "Guest",
         "free": "Free",
         "go": "Go",
         "plus": "Plus",
-        "pro": "Pro",
-        "prolite": "Pro Lite",
+        "pro": "Pro 200",
+        "prolite": "Pro 100",
+        "promax": "Pro 500",
         "free_workspace": "Free Workspace",
-        "team": "Team",
-        "self_serve_business_prolite": "Self Serve Business ProLite",
-        "self_serve_business_usage_based": "Self Serve Business Usage Based",
-        "business": "Business",
+        "team": "Business",
+        "self_serve_business_prolite": "Business Premium",
+        "self_serve_business_usage_based": "Business",
+        "business": "Enterprise",
         "ent26": "Enterprise",
+        "hc": "Enterprise",
+        "hc_consumption": "Enterprise",
+        "law": "Enterprise",
+        "finserv": "Enterprise",
         "enterprise_cbp_automation": "Enterprise (Automation)",
-        "enterprise_cbp_usage_based": "Enterprise CBP Usage Based",
+        "enterprise_cbp_usage_based": "Enterprise",
         "education": "Edu",
         "enterprise": "Enterprise",
         "edu": "Edu",
+        "edu_plus": "Edu Plus",
+        "edu_pro": "Edu Pro",
+        "sci": "Academic Researchers",
+        "sci_plus": "Academic Researchers Plus",
         "quorum": "Quorum",
         "k12": "K12",
         "unknown": "Unknown"
@@ -1682,13 +1766,12 @@ cmd_login_locked() {
       exit 1
     fi
   fi
-  current_auth_matches_snapshot || return 1
-  ensure_file_store_config || return 1
-  current_auth_matches_snapshot || return 1
+  prepare_auth_write || return 1
   if [[ "$CURRENT_AUTH_SNAPSHOT" != "null" ]]; then
     rm -f "$CURRENT_AUTH_FILE" || return 1
     printf "${GREEN}[login] previous credential is safe in the pool; auth.json cleared.${RESET}\n"
   fi
+  unlock_codex_auth
   printf "${DIM}Finish active Codex/Lumen work first; successful login restarts a running daemon.${RESET}\n"
   printf "${BOLD}Starting codex login...${RESET}\n"
   printf "${DIM}Tip: use a browser (or incognito window) where only the account you want is\n"
@@ -1702,10 +1785,12 @@ cmd_login_locked() {
     return 1
   fi
 
+  lock_codex_auth || return 1
   validate_current_auth_file || return 1
   chmod 600 "$CURRENT_AUTH_FILE" || return 1
-  expected_auth="$(cat "$CURRENT_AUTH_FILE")" || return 1
   upsert_current_auth_locked || return 1
+  expected_auth="$CURRENT_AUTH_SNAPSHOT"
+  unlock_codex_auth
   finish_account_change "$expected_auth" || return 1
   printf "\n${GREEN}[login] new account captured into the pool.${RESET}\n"
   codex_cli login status || true
